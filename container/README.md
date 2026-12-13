@@ -98,12 +98,11 @@ Every China-reachable host is kept off the proxy regardless of the file's own
 `resource.flagos.net`) and the China vendor / mirror indexes the Dockerfiles pull
 from — any `.cn` host plus the `.com` vendor mirrors (`.metax-tech.com`,
 `.mthreads.com`, `.tencent.com`, `.aliyun.com`). The proxy is the runner's
-overseas egress, so only genuinely overseas hosts (public PyPI on the FL path)
-use it; metax / hygon / mthreads pull every wheel from China and build fully
-direct. A missing or unreadable env file falls back to no proxy (direct) — the
-file can be root-owned and unreadable by the runner user, which just means that
-build runs direct. Every
-standalone Dockerfile declares the matching `http_proxy` / `https_proxy` /
+overseas egress, used for public PyPI on the FL path and GitHub when fetching
+FlashMLA and its HYTLASS submodule for Hygon vLLM. Vendor wheels still come
+directly from China. If the runner cannot read the env file, the build uses
+direct connections. Every standalone Dockerfile declares the matching
+`http_proxy` / `https_proxy` /
 `no_proxy` ARGs (empty defaults) to document them.
 
 The build step auto-detects `docker buildx` (`docker buildx version`) and
@@ -128,6 +127,38 @@ libraries (e.g. `libamd_smi.so`, which torch's ROCm build loads) that the image
 does not ship, and the base image exports the matching `LD_LIBRARY_PATH` only to
 login shells. A non-login run without the mounts would fail to load those libs
 even though the image itself is correct.
+
+### BW1000 vLLM kernel check
+
+The DTK 26.10 FlashMLA wheel with V6 code objects and the gfx938-only
+vLLM build both pass the import check. After changing either pin, run this
+inside the image on an idle BW1000 with the backend's `/opt/hyhal` mount.
+Both kernels should return ones in BF16.
+
+```python
+import torch
+import flash_mla
+import vllm._C
+import vllm._C_stable_libtorch
+import vllm.plugins
+
+vllm.plugins.load_general_plugins()  # exercises lightop's rocminfo/lsmod probe
+bf16 = dict(device="cuda", dtype=torch.bfloat16)
+q = torch.zeros((1, 1, 16, 576), **bf16)
+kv = torch.ones((1, 64, 1, 576), **bf16)
+blocks = torch.tensor([[0]], device="cuda", dtype=torch.int32)
+lengths = torch.tensor([64], device="cuda", dtype=torch.int32)
+meta, splits = flash_mla.get_mla_metadata(lengths, 16, 1)
+out, _ = flash_mla.flash_mla_with_kvcache(
+    q, kv, blocks, lengths, 512, meta, splits, causal=True
+)
+torch.testing.assert_close(out, torch.ones_like(out))
+
+hidden = torch.ones((8, 1024), **bf16)
+norm = torch.zeros_like(hidden)
+torch.ops._C.rms_norm(norm, hidden, hidden[0], 1e-6)
+torch.testing.assert_close(norm, hidden)
+```
 
 ## The vLLM image families
 
@@ -426,7 +457,9 @@ python container/scripts/image_manifest.py render \
   `2.14.1+...g4b8b86` provides the API but has been pruned. The image builds,
   verifies, and can be pushed with no further change once that wheel (or a newer
   torch2100 2.14.x cp310 build) is restored; until then the TE install step fails.
-- **iluvatar**, **hygon vLLM**, and **mthreads** are honest **seeds** built
+- **hygon vLLM** uses the gfx936-enabled vLLM 0.33.0 wheel and builds
+  FlashMLA for Code Object V5 on DTK 26.10. See the BW1000 check above.
+- **iluvatar** and **mthreads** are honest **seeds** built
   `FROM` the runtime — their headers list the exact versions/kernels to pin on
   the first green run on each vendor runner.
 - **ascend** vLLM and the **enflame** vLLM / sglang / megatron images are the

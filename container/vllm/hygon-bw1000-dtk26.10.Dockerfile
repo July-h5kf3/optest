@@ -31,15 +31,10 @@
 # /opt/flagtree is prepended to PYTHONPATH so the pin wins over any base tree; a
 # direct site-packages install would be shadowed by /opt/flagtree and never apply.
 #
-# Two image-prep steps mirror .github/scripts/install/hygon.sh: apt-install
-# libgflags-dev / libgoogle-glog-dev (the Hygon torch wheel forces
-# C10_USE_GFLAGS / C10_USE_GLOG, so anything including torch/extension.h needs
-# them), and a persistent ENV AITER_CODE_OBJECT_VERSION=5 (the DTK runtime
-# rejects aicc's default v4 code objects).
+# Keep the torch extension headers and AITER_CODE_OBJECT_VERSION=5 in sync
+# with .github/scripts/install/hygon.sh.
 #
-# Verify goal: `import torch`, `import vllm` and `import flag_gems` with no error.
-#
-# See container/README.md "Standalone per-vendor Dockerfiles".
+# See container/README.md "BW1000 vLLM kernel check" for a launch test.
 
 ARG BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-hygon-dtk26.10:2.3.0
 FROM ${BASE_IMAGE}
@@ -68,8 +63,8 @@ ENV UV_HTTP_TIMEOUT=600
 # System libraries the base image lacks. The Hygon torch wheel forces
 # C10_USE_GFLAGS / C10_USE_GLOG in its CMake macros, so anything that includes
 # torch/extension.h needs the gflags/glog headers; neither ships in the image
-# nor exists on PyPI. Mirrors .github/scripts/install/hygon.sh. DEBIAN_FRONTEND
-# is scoped to this RUN so it does not leak into the final image environment.
+# nor exists on PyPI. lightop also needs lsmod (kmod) via rocminfo to detect
+# the CU count during plugin initialization. Scope DEBIAN_FRONTEND to this RUN.
 #
 # Point apt at a China mirror (Tsinghua) first, matching the ascend image: the
 # base ships the official archive/security.ubuntu.com sources, slow and flaky
@@ -83,10 +78,12 @@ RUN set -eux; \
         sed -i -E "s#(archive|security|ports)\.ubuntu\.com#${APT_MIRROR}#g" "$f" || true; \
     done; \
     apt-get update; \
-    apt-get install -y --no-install-recommends libgflags-dev libgoogle-glog-dev; \
+    apt-get install -y --no-install-recommends kmod libgflags-dev libgoogle-glog-dev; \
     rm -rf /var/lib/apt/lists/*
 
-ARG VLLM_VERSION=0.33.0+dtk2610.torch2130.2612041232.g6d95a5
+# The earlier 2612041232 build of the same revision only targets gfx938.
+# The 2612042108 build also ships gfx936 kernels for BW1000.
+ARG VLLM_VERSION=0.33.0+dtk2610.torch2130.2612042108.g6d95a5
 ARG AITER_VERSION=0.1.9+dtk2610.torch2130.2612041227.g4c011b
 ARG HCU_VLLM_DAS_PLUGIN_VERSION=0.33.0+hcu.2612091032.g3be495
 ARG DTK_INDEX_URL=https://pypi.sourcefind.cn/nightly/dtk/
@@ -187,28 +184,9 @@ RUN uv pip install \
 # below, in the same probe-able window as the pytest/distro step above: once that
 # stack is installed the interpreter needs the host-mounted libamd_smi.so that is
 # absent during `docker build`, so uv's `--python` probe can no longer start it.
-# These are the DAS operator / attention references the benchmark baselines call:
-# flash_attn, lightop and flash_mla. All are prebuilt cp312 dtk2610/torch2130
-# wheels from the sourcefind nightly `dtk` index (DTK_INDEX_URL, a .cn host reached
-# directly with --allow-insecure-host), built against the base vendor torch 2.13.0
-# ABI.
-#
-# flash_attn and lightop are the exact versions the extra pinned; flash_mla is the
-# newest dtk2610.torch2130 cp312 nightly. The extra built flash_mla from git
-# HYGON-AI/FlashMLA-das@1cea260 with FLASH_MLA_CODE_OBJECT_VERSION=5 (the BW1000 DTK
-# runtime rejects aicc's default v4 -- the same reason AITER_CODE_OBJECT_VERSION=5
-# is set below); this prebuilt wheel is the vendor's co-published equivalent. Its
-# `g07ceff` suffix is the vendor's internal build sha, NOT a commit on the public
-# FlashMLA-das graph, so code-object v5 is taken from the dtk2610 line (published
-# only for the v5 runtime) and confirmed on the BW1000 ops-test, where a v4
-# flash_mla would miscompute silently. Bump these to newer dtk2610 nightlies as the
-# vendor publishes them.
-#
-# --no-deps so none swaps the base vendor torch/numpy or the /opt/flagtree
-# FlagTree; --excludes is the file-wide convention (a no-op under --no-deps).
+# Keep the prebuilt flash_attn and lightop wheels on the base torch ABI.
 ARG FLASH_ATTN_VERSION=2.8.4+dtk2610.torch2130.2610211904.g0f1a5a
 ARG LIGHTOP_VERSION=0.6.0+dtk2610.torch2130.2611272129.g183d21
-ARG FLASH_MLA_VERSION=1.2.0+dtk2610.torch2130.2611261254.g07ceff
 RUN uv pip install \
         --python "$(command -v python3 || command -v python)" \
         --no-cache --break-system-packages --no-deps \
@@ -217,8 +195,31 @@ RUN uv pip install \
         --index-url "${DTK_INDEX_URL}" --allow-insecure-host pypi.sourcefind.cn \
         --extra-index-url "${EXTRA_PYPI}" \
         "flash-attn==${FLASH_ATTN_VERSION}" \
-        "lightop==${LIGHTOP_VERSION}" \
-        "flash-mla==${FLASH_MLA_VERSION}"
+        "lightop==${LIGHTOP_VERSION}"
+
+# The g07ceff nightly imports but fails at kernel launch on BW1000 (V6).
+# Build the former FlagGems-vllm pin with -mcode-object-version=5. Its
+# setup.py hardcodes three architectures, ignoring PYTORCH_ROCM_ARCH.
+# Target gfx936 only. AICC still parses the gfx938 FP8 header, which uses
+# the pre-26.10 matrix-load spelling and five-argument BF16 conversion.
+ARG FLASH_MLA_REV=1cea260008b3f71cd0ec0a1f1cb9265f9e26b317
+RUN set -eu; \
+    src=$(mktemp -d); \
+    git init -q "${src}"; \
+    git -C "${src}" fetch --depth=1 https://github.com/HYGON-AI/FlashMLA-das.git "${FLASH_MLA_REV}"; \
+    git -C "${src}" checkout -q --detach FETCH_HEAD; \
+    git -C "${src}" submodule update --init --recursive; \
+    sed -i 's/--offload-arch=gfx938,gfx936,gfx928/--offload-arch=gfx936/' "${src}/setup.py"; \
+    sed -i -E \
+        -e 's/__builtin_hcu_matrix_load_64x16_b8/__builtin_hcu_matrix_load_64X16_b8/g' \
+        -e 's/__builtin_hcu_cvt_pk_bf16_f32\(0, +([^,]+), 0, +([^,]+), 0\)/__builtin_hcu_cvt_pk_bf16_f32(\1, \2, false)/g' \
+        "${src}/csrc/extension/flash_fwd_mla_kernel_fp8.h"; \
+    FLASH_MLA_OPT=1 FLASH_MLA_CODE_OBJECT_VERSION=5 MAX_JOBS=16 \
+    uv pip install \
+        --python "$(command -v python3 || command -v python)" \
+        --no-cache --break-system-packages --no-deps --no-build-isolation \
+        "${src}"; \
+    rm -rf "${src}"
 
 # pandas, deps-on so its pure-Python closure (python-dateutil, pytz, tzdata) comes
 # too. aiter imports pandas at run time but does not declare it. numpy is in the
@@ -278,11 +279,10 @@ RUN uv pip install \
         --extra-index-url "${EXTRA_PYPI}" \
         "hcu-vllm-das-plugin==${HCU_VLLM_DAS_PLUGIN_VERSION}"
 
-# aiter code-object version. Per .github/scripts/install/hygon.sh: the DTK
-# runtime only executes code objects older than v4, while aicc emits v4 by
-# default, which fails silently as a kernel that writes nothing. ops-test
-# persists this through GITHUB_ENV; the standalone image carries it as a
-# persistent ENV so the setting survives into any `docker run`.
+# AITER compiles kernels at runtime and needs its own V5 setting.
 ENV AITER_CODE_OBJECT_VERSION=5
+
+# Use the Python bindings shipped with the host-mounted libamd_smi.so.
+ENV PYTHONPATH=${PYTHONPATH}:/opt/hyhal/share/amd_smi
 
 WORKDIR /workspace
