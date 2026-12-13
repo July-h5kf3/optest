@@ -216,6 +216,7 @@ RUN set -eu; \
     uv pip install \
         --python "$(command -v python3 || command -v python)" \
         --no-cache --break-system-packages --no-deps --no-build-isolation \
+        --excludes /etc/flagos-uv-excludes.txt \
         "${src}"; \
     rm -rf "${src}"
 
