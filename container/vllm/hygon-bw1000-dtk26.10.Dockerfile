@@ -33,8 +33,6 @@
 #
 # Keep the torch extension headers and AITER_CODE_OBJECT_VERSION=5 in sync
 # with .github/scripts/install/hygon.sh.
-#
-# See container/README.md "BW1000 vLLM kernel check" for a launch test.
 
 ARG BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-hygon-dtk26.10:2.3.0
 FROM ${BASE_IMAGE}
