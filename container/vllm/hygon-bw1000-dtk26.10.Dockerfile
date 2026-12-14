@@ -31,8 +31,16 @@
 # /opt/flagtree is prepended to PYTHONPATH so the pin wins over any base tree; a
 # direct site-packages install would be shadowed by /opt/flagtree and never apply.
 #
-# Keep the torch extension headers and AITER_CODE_OBJECT_VERSION=5 in sync
-# with .github/scripts/install/hygon.sh.
+# Image preparation stays in this vendor image: apt-install kmod /
+# libgflags-dev / libgoogle-glog-dev (the Hygon torch wheel forces
+# C10_USE_GFLAGS / C10_USE_GLOG, so anything including torch/extension.h needs
+# them, and lightop needs lsmod via rocminfo), and set the persistent
+# AITER_CODE_OBJECT_VERSION=5 required because the DTK runtime rejects aicc's
+# default v4 code objects.
+#
+# Verify goal: `import torch`, `import vllm` and `import flag_gems` with no error.
+#
+# See container/README.md "Standalone per-vendor Dockerfiles".
 
 ARG BASE_IMAGE=harbor.baai.ac.cn/flagos-runtime/flagos-runtime-hygon-dtk26.10:2.3.0
 FROM ${BASE_IMAGE}
@@ -62,7 +70,8 @@ ENV UV_HTTP_TIMEOUT=600
 # C10_USE_GFLAGS / C10_USE_GLOG in its CMake macros, so anything that includes
 # torch/extension.h needs the gflags/glog headers; neither ships in the image
 # nor exists on PyPI. lightop also needs lsmod (kmod) via rocminfo to detect
-# the CU count during plugin initialization. Scope DEBIAN_FRONTEND to this RUN.
+# the CU count during plugin initialization. DEBIAN_FRONTEND is scoped to this
+# RUN so it does not leak into the final image environment.
 #
 # Point apt at a China mirror (Tsinghua) first, matching the ascend image: the
 # base ships the official archive/security.ubuntu.com sources, slow and flaky
@@ -278,7 +287,9 @@ RUN uv pip install \
         --extra-index-url "${EXTRA_PYPI}" \
         "hcu-vllm-das-plugin==${HCU_VLLM_DAS_PLUGIN_VERSION}"
 
-# AITER compiles kernels at runtime and needs its own V5 setting.
+# aiter code-object version: the DTK runtime only executes code objects older
+# than v4, while aicc emits v4 by default, which fails silently as a kernel that
+# writes nothing. The standalone image carries this as a persistent ENV.
 ENV AITER_CODE_OBJECT_VERSION=5
 
 # Use the Python bindings shipped with the host-mounted libamd_smi.so.
