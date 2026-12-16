@@ -205,29 +205,32 @@ RUN uv pip install \
         "lightop==${LIGHTOP_VERSION}"
 
 # The g07ceff nightly imports but fails at kernel launch on BW1000 (V6).
-# Build the former FlagGems-vllm pin with -mcode-object-version=5. Its
-# setup.py hardcodes three architectures, ignoring PYTORCH_ROCM_ARCH.
-# Target gfx936 only. AICC still parses the gfx938 FP8 header, which uses
-# the pre-26.10 matrix-load spelling and five-argument BF16 conversion.
+# Build the former FlagGems-vllm pin with -mcode-object-version=5, targeting
+# gfx936 only (setup.py hardcodes three architectures, ignoring
+# PYTORCH_ROCM_ARCH). The 2.3.0 runtime's AICC (Clang 22) compiles the
+# gfx938 FP8 header unmodified, so no source sed is needed. Shadow the base
+# image's amdsmi only for this build subprocess so `import torch` in
+# setup.py does not fail on the runtime-only host libamd_smi.so mount.
+# setup.py declares only `torch` in install_requires (owned by the base
+# image and excluded via /etc/flagos-uv-excludes.txt).
 ARG FLASH_MLA_REV=1cea260008b3f71cd0ec0a1f1cb9265f9e26b317
 RUN set -eu; \
     src=$(mktemp -d); \
+    stub=$(mktemp -d); \
+    trap 'rm -rf "${src}" "${stub}"' EXIT; \
+    printf 'raise ModuleNotFoundError("amdsmi disabled during docker build")\n' > "${stub}/amdsmi.py"; \
     git init -q "${src}"; \
     git -C "${src}" fetch --depth=1 https://github.com/HYGON-AI/FlashMLA-das.git "${FLASH_MLA_REV}"; \
     git -C "${src}" checkout -q --detach FETCH_HEAD; \
     git -C "${src}" submodule update --init --recursive; \
     sed -i 's/--offload-arch=gfx938,gfx936,gfx928/--offload-arch=gfx936/' "${src}/setup.py"; \
-    sed -i -E \
-        -e 's/__builtin_hcu_matrix_load_64x16_b8/__builtin_hcu_matrix_load_64X16_b8/g' \
-        -e 's/__builtin_hcu_cvt_pk_bf16_f32\(0, +([^,]+), 0, +([^,]+), 0\)/__builtin_hcu_cvt_pk_bf16_f32(\1, \2, false)/g' \
-        "${src}/csrc/extension/flash_fwd_mla_kernel_fp8.h"; \
+    PYTHONPATH="${stub}${PYTHONPATH:+:${PYTHONPATH}}" \
     FLASH_MLA_OPT=1 FLASH_MLA_CODE_OBJECT_VERSION=5 MAX_JOBS=16 \
     uv pip install \
         --python "$(command -v python3 || command -v python)" \
         --no-cache --break-system-packages --no-deps --no-build-isolation \
         --excludes /etc/flagos-uv-excludes.txt \
-        "${src}"; \
-    rm -rf "${src}"
+        "${src}"
 
 # pandas, deps-on so its pure-Python closure (python-dateutil, pytz, tzdata) comes
 # too. aiter imports pandas at run time but does not declare it. numpy is in the
@@ -293,6 +296,8 @@ RUN uv pip install \
 ENV AITER_CODE_OBJECT_VERSION=5
 
 # Use the Python bindings shipped with the host-mounted libamd_smi.so.
-ENV PYTHONPATH=${PYTHONPATH}:/opt/hyhal/share/amd_smi
+# Include both share/smi and share/amd_smi so host bindings override the
+# base image's site-packages amdsmi across Hygon driver/hyhal layouts.
+ENV PYTHONPATH=${PYTHONPATH}:/opt/hyhal/share/smi:/opt/hyhal/share/amd_smi
 
 WORKDIR /workspace
